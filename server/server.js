@@ -7,6 +7,7 @@ const { Server } = require('socket.io')
 const cors = require('cors')
 const mongoose = require('mongoose')
 const Board = require('./models/Board')
+const { AccessToken } = require('livekit-server-sdk')
 
 const app = express()
 
@@ -16,6 +17,67 @@ const MAX_IMAGE_SIZE = 5 * 1024 * 1024
 const MAX_PAGES = 30
 
 app.use(cors({ origin: FRONTEND_URL }))
+app.use(express.json())
+app.post('/api/livekit/token', async (req, res) => {
+  try {
+    const { roomName, participantName } = req.body
+
+    if (
+      typeof roomName !== 'string' ||
+      !/^[a-zA-Z0-9_-]{1,64}$/.test(roomName)
+    ) {
+      return res.status(400).json({ error: 'Invalid room name' })
+    }
+
+    if (
+      typeof participantName !== 'string' ||
+      !participantName.trim() ||
+      participantName.trim().length > 50
+    ) {
+      return res.status(400).json({ error: 'Invalid participant name' })
+    }
+
+    if (
+      !process.env.LIVEKIT_API_KEY ||
+      !process.env.LIVEKIT_API_SECRET ||
+      !process.env.LIVEKIT_URL
+    ) {
+      return res.status(500).json({ error: 'LiveKit is not configured' })
+    }
+
+    const identity = `participant-${Date.now()}-${Math.random()
+      .toString(36)
+      .slice(2, 8)}`
+
+    const token = new AccessToken(
+      process.env.LIVEKIT_API_KEY,
+      process.env.LIVEKIT_API_SECRET,
+      {
+        identity,
+        name: participantName.trim(),
+        ttl: '2h'
+      }
+    )
+
+    token.addGrant({
+      roomJoin: true,
+      room: roomName,
+      canPublish: true,
+      canSubscribe: true,
+      canPublishData: true
+    })
+
+    const jwt = await token.toJwt()
+
+    res.json({
+      token: jwt,
+      serverUrl: process.env.LIVEKIT_URL
+    })
+  } catch (error) {
+    console.error('LiveKit token error:', error)
+    res.status(500).json({ error: 'Could not create video token' })
+  }
+})
 
 const server = http.createServer(app)
 

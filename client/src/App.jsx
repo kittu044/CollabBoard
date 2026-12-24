@@ -2,6 +2,8 @@
 import { useEffect, useRef, useState } from 'react'
 import { io } from 'socket.io-client'
 import Toolbar from './components/Toolbar'
+import { LiveKitRoom, VideoConference } from '@livekit/components-react'
+import '@livekit/components-styles'
 
 const SERVER_URL =
   import.meta.env.VITE_SERVER_URL || 'http://localhost:5000'
@@ -47,6 +49,11 @@ function App() {
   const [roomCode, setRoomCode] = useState('')
   const [joinCode, setJoinCode] = useState('')
   const [joined, setJoined] = useState(false)
+  const [videoOpen, setVideoOpen] = useState(false)
+  const [videoToken, setVideoToken] = useState('')
+  const [videoServerUrl, setVideoServerUrl] = useState('')
+  const [videoLoading, setVideoLoading] = useState(false)
+  const [videoError, setVideoError] = useState('')
 
   const [userCount, setUserCount] = useState(0)
   const [connectionStatus, setConnectionStatus] = useState('Connecting...')
@@ -459,8 +466,50 @@ function App() {
     })
   }
 
+  // START VIDEO CALL
+  const startVideoCall = async () => {
+    setVideoLoading(true)
+    setVideoError('')
+
+    try {
+      const response = await fetch(`${SERVER_URL}/api/livekit/token`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({
+          roomName: roomCode,
+          participantName: username
+        })
+      })
+
+      const data = await response.json()
+
+      if (!response.ok) {
+        throw new Error(data.error || 'Could not start video call')
+      }
+
+      setVideoToken(data.token)
+      setVideoServerUrl(data.serverUrl)
+      setVideoOpen(true)
+    } catch (error) {
+      setVideoError(error.message || 'Could not start video call')
+    } finally {
+      setVideoLoading(false)
+    }
+  }
+
+  // END VIDEO CALL
+  const endVideoCall = () => {
+    setVideoOpen(false)
+    setVideoToken('')
+    setVideoServerUrl('')
+  }
+
   // LEAVE ROOM
   const leaveRoom = () => {
+    endVideoCall()
+
     if (socketRef.current?.connected) {
       socketRef.current.emit('leave-room', roomCode)
     }
@@ -1152,6 +1201,14 @@ function App() {
           </div>
 
           <button
+            onClick={startVideoCall}
+            disabled={videoLoading || videoOpen}
+            className="rounded-lg bg-green-600 px-3 py-2 text-sm font-semibold transition hover:bg-green-500 disabled:cursor-not-allowed disabled:opacity-50 sm:px-4"
+          >
+            {videoLoading ? 'Connecting...' : videoOpen ? 'Video Call Active' : 'Start Video Call'}
+          </button>
+
+          <button
             onClick={leaveRoom}
             className="rounded-lg bg-red-600 px-3 py-2 text-sm font-semibold transition hover:bg-red-500 sm:px-4"
           >
@@ -1276,6 +1333,50 @@ function App() {
             </button>
           </div>
         </section>
+
+        {videoError && (
+          <p
+            role="alert"
+            className="mb-4 rounded-xl border border-red-300 bg-red-50 p-3 text-sm text-red-700"
+          >
+            {videoError}
+          </p>
+        )}
+
+        {videoOpen && videoToken && (
+          <section className="mb-5 overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm">
+            <div className="flex flex-wrap items-center justify-between gap-3 bg-slate-950 px-5 py-4 text-white">
+              <div>
+                <h2 className="font-bold">📹 Classroom Video Call</h2>
+                <p className="mt-1 text-xs text-slate-400">
+                  Room: {roomCode}
+                </p>
+              </div>
+
+              <button
+                onClick={endVideoCall}
+                className="rounded-lg bg-red-600 px-4 py-2 text-sm font-semibold transition hover:bg-red-500"
+              >
+                End Video Call
+              </button>
+            </div>
+
+            <div className="min-h-[450px] bg-slate-950">
+              <LiveKitRoom
+                token={videoToken}
+                serverUrl={videoServerUrl}
+                connect={true}
+                video={true}
+                audio={true}
+                data-lk-theme="default"
+                style={{ height: '550px' }}
+                onDisconnected={endVideoCall}
+              >
+                <VideoConference />
+              </LiveKitRoom>
+            </div>
+          </section>
+        )}
 
         <div className="grid grid-cols-1 gap-5 xl:grid-cols-[minmax(0,1fr)_340px]">
           <section className="min-w-0">
