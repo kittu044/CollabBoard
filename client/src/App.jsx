@@ -1,9 +1,22 @@
 
 import { useEffect, useRef, useState } from 'react'
 import { io } from 'socket.io-client'
+import Toolbar from './components/Toolbar'
 
 const SERVER_URL =
   import.meta.env.VITE_SERVER_URL || 'http://localhost:5000'
+
+const SHAPE_TOOLS = ['line', 'rectangle', 'circle', 'triangle']
+
+const SUPPORTED_TOOLS = [
+  'pen',
+  'eraser',
+  'text',
+  'highlight',
+  ...SHAPE_TOOLS
+]
+
+const MAX_PAGES = 30
 
 function App() {
   const canvasRef = useRef(null)
@@ -13,11 +26,23 @@ function App() {
   const lastPointRef = useRef(null)
   const pendingImageRef = useRef(null)
   const chatEndRef = useRef(null)
+  const shapeStartRef = useRef(null)
+  const shapeSnapshotRef = useRef(null)
+  const pagesRef = useRef([{ image: '', background: 'white' }])
+  const currentPageRef = useRef(0)
+  const imageRenderRef = useRef(0)
 
   const [color, setColor] = useState('#2563eb')
   const [size, setSize] = useState(4)
-  const [eraser, setEraser] = useState(false)
+  const [activeTool, setActiveTool] = useState('pen')
   const [drawing, setDrawing] = useState(false)
+  const [textEditor, setTextEditor] = useState(null)
+  const [background, setBackground] = useState('white')
+
+  const [pages, setPages] = useState([
+    { image: '', background: 'white' }
+  ])
+  const [currentPage, setCurrentPage] = useState(0)
 
   const [roomCode, setRoomCode] = useState('')
   const [joinCode, setJoinCode] = useState('')
@@ -29,17 +54,25 @@ function App() {
 
   const [username, setUsername] = useState('User')
   const [participants, setParticipants] = useState([])
+  const [mySocketId, setMySocketId] = useState('')
 
   const [message, setMessage] = useState('')
   const [messages, setMessages] = useState([])
 
-  // DRAW SAVED IMAGE
+  // UPDATE PAGE STATE AND REFERENCE
+  const updatePages = (newPages) => {
+    pagesRef.current = newPages
+    setPages(newPages)
+  }
+
+  // DISPLAY SAVED BOARD IMAGE
   const displayImage = (image) => {
     pendingImageRef.current = image
 
     const canvas = canvasRef.current
     if (!canvas) return
 
+    const renderId = ++imageRenderRef.current
     const ctx = canvas.getContext('2d')
 
     ctx.clearRect(0, 0, canvas.width, canvas.height)
@@ -49,7 +82,12 @@ function App() {
     const img = new Image()
 
     img.onload = () => {
-      if (canvasRef.current !== canvas) return
+      if (
+        canvasRef.current !== canvas ||
+        imageRenderRef.current !== renderId
+      ) {
+        return
+      }
 
       ctx.clearRect(0, 0, canvas.width, canvas.height)
       ctx.drawImage(img, 0, 0)
@@ -58,22 +96,84 @@ function App() {
     img.src = image
   }
 
+  // LOAD BOARD AND ALL PAGES
+  const handleLoadBoard = (data) => {
+    if (typeof data === 'string') {
+      const oldPage = {
+        image: data,
+        background: 'white'
+      }
+
+      updatePages([oldPage])
+      currentPageRef.current = 0
+      setCurrentPage(0)
+      setBackground('white')
+      displayImage(data)
+      return
+    }
+
+    if (!data || typeof data !== 'object') return
+
+    // Support the new multiple-page format
+    if (Array.isArray(data.pages) && data.pages.length > 0) {
+      const loadedPages = data.pages.map((page) => ({
+        image: page.image || '',
+        background:
+          page.background === 'blackboard' ? 'blackboard' : 'white'
+      }))
+
+      const active = Math.min(
+        Math.max(Number(data.activePage) || 0, 0),
+        loadedPages.length - 1
+      )
+
+      updatePages(loadedPages)
+      currentPageRef.current = active
+      setCurrentPage(active)
+
+      const selectedPage = loadedPages[active]
+
+      setBackground(selectedPage.background)
+      displayImage(selectedPage.image)
+
+      historyRef.current = []
+      redoRef.current = []
+      return
+    }
+
+    // Support old saved board format
+    const oldPage = {
+      image: data.image || '',
+      background:
+        data.background === 'blackboard' ? 'blackboard' : 'white'
+    }
+
+    updatePages([oldPage])
+    currentPageRef.current = 0
+    setCurrentPage(0)
+    setBackground(oldPage.background)
+    displayImage(oldPage.image)
+  }
+
   // SOCKET CONNECTION
   useEffect(() => {
     const socket = io(SERVER_URL)
     socketRef.current = socket
 
     socket.on('connect', () => {
+      setMySocketId(socket.id)
       setConnectionStatus('Connected')
       setErrorMessage('')
     })
 
     socket.on('disconnect', () => {
+      setMySocketId('')
       setConnectionStatus('Disconnected')
       setErrorMessage('Connection lost. Trying to reconnect...')
     })
 
     socket.on('connect_error', () => {
+      setMySocketId('')
       setConnectionStatus('Connection failed')
       setErrorMessage(
         'Unable to connect to the server. Please make sure the backend is running.'
@@ -87,15 +187,118 @@ function App() {
       setMessages((prev) => [...prev, data])
     })
 
-    socket.on('load-board', displayImage)
+    socket.on('load-board', handleLoadBoard)
+
+    // RECEIVE UPDATED PAGE
+    socket.on('page-updated', (data) => {
+      if (
+        !data ||
+        !Number.isInteger(data.pageIndex) ||
+        !['white', 'blackboard'].includes(data.background)
+      ) {
+        return
+      }
+
+      const updatedPages = [...pagesRef.current]
+
+      if (
+        data.pageIndex < 0 ||
+        data.pageIndex >= MAX_PAGES ||
+        data.pageIndex >= updatedPages.length
+      ) {
+        return
+      }
+
+      updatedPages[data.pageIndex] = {
+        image: data.image || '',
+        background: data.background
+      }
+
+      updatePages(updatedPages)
+
+      if (data.pageIndex === currentPageRef.current) {
+        setBackground(data.background)
+        displayImage(data.image || '')
+      }
+    })
+
+    // RECEIVE PAGE LIST CHANGES
+    socket.on('pages-updated', (data) => {
+      if (
+        !data ||
+        !Array.isArray(data.pages) ||
+        data.pages.length === 0
+      ) {
+        return
+      }
+
+      const updatedPages = data.pages.map((page) => ({
+        image: page.image || '',
+        background:
+          page.background === 'blackboard' ? 'blackboard' : 'white'
+      }))
+
+      const active = Math.min(
+        Math.max(data.activePage || 0, 0),
+        updatedPages.length - 1
+      )
+
+      updatePages(updatedPages)
+      currentPageRef.current = active
+      setCurrentPage(active)
+
+      const selectedPage = updatedPages[active]
+
+      setBackground(selectedPage.background)
+      displayImage(selectedPage.image)
+
+      historyRef.current = []
+      redoRef.current = []
+      setTextEditor(null)
+    })
+
+    // RECEIVE PAGE SWITCH
+    socket.on('page-changed', (active) => {
+      if (
+        !Number.isInteger(active) ||
+        active < 0 ||
+        active >= pagesRef.current.length
+      ) {
+        return
+      }
+
+      currentPageRef.current = active
+      setCurrentPage(active)
+
+      const selectedPage = pagesRef.current[active]
+
+      setBackground(selectedPage.background)
+      displayImage(selectedPage.image)
+
+      historyRef.current = []
+      redoRef.current = []
+      setTextEditor(null)
+      setDrawing(false)
+    })
+
+    // LEGACY BOARD SYNCHRONIZATION
     socket.on('sync-board', displayImage)
 
+    socket.on('background-changed', (newBackground) => {
+      if (newBackground === 'white' || newBackground === 'blackboard') {
+        setBackground(newBackground)
+      }
+    })
+
+    // REAL-TIME DRAWING
     socket.on('draw', (data) => {
       const canvas = canvasRef.current
       if (!canvas) return
 
       const ctx = canvas.getContext('2d')
 
+      ctx.globalCompositeOperation = 'source-over'
+      ctx.globalAlpha = 1
       ctx.beginPath()
       ctx.moveTo(data.prevX, data.prevY)
       ctx.lineTo(data.x, data.y)
@@ -106,6 +309,7 @@ function App() {
       ctx.stroke()
     })
 
+    // LEGACY CLEAR EVENT
     socket.on('clear-board', () => {
       displayImage('')
       historyRef.current = []
@@ -118,14 +322,14 @@ function App() {
     }
   }, [])
 
-  // LOAD IMAGE AFTER CANVAS IS RENDERED
+  // LOAD BOARD AFTER CANVAS RENDERS
   useEffect(() => {
     if (joined && pendingImageRef.current !== null) {
       displayImage(pendingImageRef.current)
     }
   }, [joined])
 
-  // SCROLL CHAT TO LATEST MESSAGE
+  // SCROLL CHAT
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: 'smooth' })
   }, [messages])
@@ -167,10 +371,7 @@ function App() {
 
     socketRef.current.emit(
       'create-room',
-      {
-        roomCode: code,
-        username: cleanName
-      },
+      { roomCode: code, username: cleanName },
       (response) => {
         if (!response?.success) {
           setErrorMessage(response?.message || 'Unable to create room.')
@@ -180,9 +381,20 @@ function App() {
         setRoomCode(code)
         setMessages([])
         setParticipants([])
+        setBackground('white')
+
+        const initialPages = [
+          { image: '', background: 'white' }
+        ]
+
+        updatePages(initialPages)
+        currentPageRef.current = 0
+        setCurrentPage(0)
+
         historyRef.current = []
         redoRef.current = []
         pendingImageRef.current = ''
+
         setJoined(true)
       }
     )
@@ -206,10 +418,7 @@ function App() {
 
     socketRef.current.emit(
       'join-room',
-      {
-        roomCode: code,
-        username: cleanName
-      },
+      { roomCode: code, username: cleanName },
       (response) => {
         if (!response?.success) {
           setErrorMessage(response?.message || 'Unable to join room.')
@@ -226,6 +435,30 @@ function App() {
     )
   }
 
+  // SAVE CURRENT PAGE DATA
+  const getCurrentPageData = () => {
+    if (!canvasRef.current) {
+      return pagesRef.current[currentPageRef.current]
+    }
+
+    return {
+      image: canvasRef.current.toDataURL('image/png'),
+      background
+    }
+  }
+
+  // SAVE PAGE TO SERVER
+  const savePage = (pageIndex, pageData) => {
+    if (!socketRef.current?.connected) return
+
+    socketRef.current.emit('page-update', {
+      roomCode,
+      pageIndex,
+      image: pageData.image,
+      background: pageData.background
+    })
+  }
+
   // LEAVE ROOM
   const leaveRoom = () => {
     if (socketRef.current?.connected) {
@@ -240,11 +473,194 @@ function App() {
     setMessages([])
     setMessage('')
     setDrawing(false)
+    setTextEditor(null)
+    setBackground('white')
+
+    const initialPages = [
+      { image: '', background: 'white' }
+    ]
+
+    updatePages(initialPages)
+    currentPageRef.current = 0
+    setCurrentPage(0)
 
     historyRef.current = []
     redoRef.current = []
     lastPointRef.current = null
+    shapeStartRef.current = null
+    shapeSnapshotRef.current = null
     pendingImageRef.current = null
+  }
+
+  // CHANGE BOARD BACKGROUND
+  const changeBackground = (newBackground) => {
+    if (
+      !['white', 'blackboard'].includes(newBackground) ||
+      newBackground === background
+    ) {
+      return
+    }
+
+    if (!socketRef.current?.connected) {
+      setErrorMessage('Not connected to the server.')
+      return
+    }
+
+    const pageData = {
+      image: canvasRef.current?.toDataURL('image/png') || '',
+      background: newBackground
+    }
+
+    const updatedPages = [...pagesRef.current]
+    updatedPages[currentPageRef.current] = pageData
+
+    updatePages(updatedPages)
+    setBackground(newBackground)
+
+    savePage(currentPageRef.current, pageData)
+  }
+
+  // ADD PAGE
+  const addPage = () => {
+    if (!socketRef.current?.connected) {
+      setErrorMessage('Not connected to the server.')
+      return
+    }
+
+    if (pagesRef.current.length >= MAX_PAGES) {
+      setErrorMessage(`You can create a maximum of ${MAX_PAGES} pages.`)
+      return
+    }
+
+    const savedCurrentPage = getCurrentPageData()
+    const updatedPages = [...pagesRef.current]
+
+    updatedPages[currentPageRef.current] = savedCurrentPage
+
+    const newPage = {
+      image: '',
+      background: 'white'
+    }
+
+    updatedPages.push(newPage)
+
+    const newIndex = updatedPages.length - 1
+
+    updatePages(updatedPages)
+    currentPageRef.current = newIndex
+    setCurrentPage(newIndex)
+
+    setBackground('white')
+    setTextEditor(null)
+    setDrawing(false)
+
+    historyRef.current = []
+    redoRef.current = []
+
+    displayImage('')
+
+    socketRef.current.emit('pages-update', {
+      roomCode,
+      pages: updatedPages,
+      activePage: newIndex
+    })
+  }
+
+  // GO TO A PAGE
+  const goToPage = (targetPage) => {
+    if (
+      !socketRef.current?.connected ||
+      targetPage < 0 ||
+      targetPage >= pagesRef.current.length ||
+      targetPage === currentPageRef.current
+    ) {
+      return
+    }
+
+    const savedCurrentPage = getCurrentPageData()
+    const updatedPages = [...pagesRef.current]
+
+    updatedPages[currentPageRef.current] = savedCurrentPage
+
+    updatePages(updatedPages)
+
+    savePage(currentPageRef.current, savedCurrentPage)
+
+    currentPageRef.current = targetPage
+    setCurrentPage(targetPage)
+
+    const selectedPage = updatedPages[targetPage]
+
+    setBackground(selectedPage.background)
+    displayImage(selectedPage.image)
+
+    setTextEditor(null)
+    setDrawing(false)
+
+    lastPointRef.current = null
+    shapeStartRef.current = null
+    shapeSnapshotRef.current = null
+
+    historyRef.current = []
+    redoRef.current = []
+
+    socketRef.current.emit('page-change', {
+      roomCode,
+      activePage: targetPage
+    })
+  }
+
+  // DELETE CURRENT PAGE
+  const deletePage = () => {
+    if (!socketRef.current?.connected) {
+      setErrorMessage('Not connected to the server.')
+      return
+    }
+
+    if (pagesRef.current.length <= 1) {
+      setErrorMessage('You must keep at least one page.')
+      return
+    }
+
+    const confirmed = window.confirm(
+      `Delete page ${currentPageRef.current + 1}? This cannot be undone.`
+    )
+
+    if (!confirmed) return
+
+    const updatedPages = [...pagesRef.current]
+
+    updatedPages.splice(currentPageRef.current, 1)
+
+    const newIndex = Math.min(
+      currentPageRef.current,
+      updatedPages.length - 1
+    )
+
+    updatePages(updatedPages)
+    currentPageRef.current = newIndex
+    setCurrentPage(newIndex)
+
+    const selectedPage = updatedPages[newIndex]
+
+    setBackground(selectedPage.background)
+    displayImage(selectedPage.image)
+
+    setTextEditor(null)
+    setDrawing(false)
+
+    lastPointRef.current = null
+    shapeStartRef.current = null
+    shapeSnapshotRef.current = null
+
+    historyRef.current = []
+    redoRef.current = []
+
+    socketRef.current.emit('pages-update', {
+      roomCode,
+      pages: updatedPages,
+      activePage: newIndex
+    })
   }
 
   // SEND CHAT MESSAGE
@@ -270,9 +686,95 @@ function App() {
     }
   }
 
+  // DRAW SHAPE
+  const drawShape = (ctx, tool, start, end) => {
+    const left = Math.min(start.x, end.x)
+    const top = Math.min(start.y, end.y)
+    const width = Math.abs(end.x - start.x)
+    const height = Math.abs(end.y - start.y)
+
+    ctx.globalCompositeOperation = 'source-over'
+    ctx.globalAlpha = 1
+    ctx.beginPath()
+    ctx.strokeStyle = color
+    ctx.lineWidth = size
+    ctx.lineCap = 'round'
+    ctx.lineJoin = 'round'
+
+    if (tool === 'line') {
+      ctx.moveTo(start.x, start.y)
+      ctx.lineTo(end.x, end.y)
+    }
+
+    if (tool === 'rectangle') {
+      ctx.rect(left, top, width, height)
+    }
+
+    if (tool === 'circle') {
+      const radius = Math.sqrt(
+        (end.x - start.x) ** 2 + (end.y - start.y) ** 2
+      )
+
+      ctx.arc(start.x, start.y, radius, 0, Math.PI * 2)
+    }
+
+    if (tool === 'triangle') {
+      ctx.moveTo(left + width / 2, top)
+      ctx.lineTo(left + width, top + height)
+      ctx.lineTo(left, top + height)
+      ctx.closePath()
+    }
+
+    ctx.stroke()
+  }
+
+  // PLACE TEXT
+  const placeText = () => {
+    if (!textEditor || !canvasRef.current) return
+
+    if (!textEditor.value.trim()) {
+      setTextEditor(null)
+      return
+    }
+
+    const canvas = canvasRef.current
+    const ctx = canvas.getContext('2d')
+
+    historyRef.current.push(
+      ctx.getImageData(0, 0, canvas.width, canvas.height)
+    )
+
+    redoRef.current = []
+
+    ctx.globalCompositeOperation = 'source-over'
+    ctx.globalAlpha = 1
+    ctx.font = `${size * 5}px Arial`
+    ctx.fillStyle = color
+    ctx.textBaseline = 'top'
+
+    textEditor.value.split('\n').forEach((line, index) => {
+      ctx.fillText(line, textEditor.x, textEditor.y + index * size * 6)
+    })
+
+    setTextEditor(null)
+    syncBoard()
+  }
+
   // START DRAWING
   const startDrawing = (e) => {
     if (!socketRef.current?.connected) return
+
+    if (activeTool === 'text') {
+      const point = getPosition(e)
+
+      setTextEditor({
+        x: point.x,
+        y: point.y,
+        value: ''
+      })
+
+      return
+    }
 
     const canvas = canvasRef.current
     const ctx = canvas.getContext('2d')
@@ -283,75 +785,133 @@ function App() {
     )
 
     redoRef.current = []
-    lastPointRef.current = point
-
-    ctx.beginPath()
-    ctx.moveTo(point.x, point.y)
 
     canvas.setPointerCapture(e.pointerId)
+
+    if (SHAPE_TOOLS.includes(activeTool)) {
+      shapeStartRef.current = point
+      shapeSnapshotRef.current = ctx.getImageData(
+        0,
+        0,
+        canvas.width,
+        canvas.height
+      )
+    } else {
+      lastPointRef.current = point
+      ctx.beginPath()
+      ctx.moveTo(point.x, point.y)
+    }
+
     setDrawing(true)
   }
 
-  // DRAW
+  // DRAW OR PREVIEW
   const draw = (e) => {
-    if (!drawing || !lastPointRef.current) return
+    if (!drawing) return
 
     const canvas = canvasRef.current
     const ctx = canvas.getContext('2d')
-
     const point = getPosition(e)
+
+    if (SHAPE_TOOLS.includes(activeTool)) {
+      if (!shapeStartRef.current || !shapeSnapshotRef.current) return
+
+      ctx.putImageData(shapeSnapshotRef.current, 0, 0)
+      drawShape(ctx, activeTool, shapeStartRef.current, point)
+      return
+    }
+
+    if (!lastPointRef.current) return
+
     const previous = lastPointRef.current
 
-    const strokeColor = eraser ? '#ffffff' : color
-    const strokeSize = eraser ? 25 : size
+    const isEraser = activeTool === 'eraser'
+    const isHighlight = activeTool === 'highlight'
+
+    const strokeColor = color
+
+    const strokeSize = isEraser
+      ? 25
+      : isHighlight
+        ? Math.max(size * 4, 18)
+        : size
 
     ctx.beginPath()
     ctx.moveTo(previous.x, previous.y)
     ctx.lineTo(point.x, point.y)
-    ctx.strokeStyle = strokeColor
     ctx.lineWidth = strokeSize
     ctx.lineCap = 'round'
     ctx.lineJoin = 'round'
+
+    if (isEraser) {
+      ctx.globalCompositeOperation = 'destination-out'
+      ctx.globalAlpha = 1
+      ctx.strokeStyle = '#000000'
+    } else {
+      ctx.globalCompositeOperation = 'source-over'
+      ctx.strokeStyle = strokeColor
+      ctx.globalAlpha = isHighlight ? 0.28 : 1
+    }
+
     ctx.stroke()
 
-    socketRef.current.emit('draw', {
-      roomCode,
-      prevX: previous.x,
-      prevY: previous.y,
-      x: point.x,
-      y: point.y,
-      color: strokeColor,
-      size: strokeSize
-    })
+    ctx.globalAlpha = 1
+    ctx.globalCompositeOperation = 'source-over'
+
+    if (!isEraser && !isHighlight) {
+      socketRef.current.emit('draw', {
+        roomCode,
+        prevX: previous.x,
+        prevY: previous.y,
+        x: point.x,
+        y: point.y,
+        color: strokeColor,
+        size: strokeSize
+      })
+    }
 
     lastPointRef.current = point
   }
 
-  // SAVE BOARD
+  // SAVE CURRENT PAGE
   const syncBoard = () => {
     if (!socketRef.current?.connected || !canvasRef.current) return
 
-    const image = canvasRef.current.toDataURL('image/png')
+    const pageIndex = currentPageRef.current
 
-    socketRef.current.emit('sync-board', {
-      roomCode,
-      image
-    })
+    const pageData = {
+      image: canvasRef.current.toDataURL('image/png'),
+      background
+    }
+
+    const updatedPages = [...pagesRef.current]
+    updatedPages[pageIndex] = pageData
+
+    updatePages(updatedPages)
+    savePage(pageIndex, pageData)
   }
 
   // STOP DRAWING
   const stopDrawing = () => {
-    if (lastPointRef.current) {
+    const wasDrawing =
+      lastPointRef.current !== null ||
+      shapeStartRef.current !== null
+
+    if (wasDrawing) {
       syncBoard()
     }
 
     setDrawing(false)
     lastPointRef.current = null
+    shapeStartRef.current = null
+    shapeSnapshotRef.current = null
   }
 
   // UNDO
   const undo = () => {
     const canvas = canvasRef.current
+    if (!canvas) return
+
     const ctx = canvas.getContext('2d')
 
     if (historyRef.current.length === 0) return
@@ -367,6 +927,8 @@ function App() {
   // REDO
   const redo = () => {
     const canvas = canvasRef.current
+    if (!canvas) return
+
     const ctx = canvas.getContext('2d')
 
     if (redoRef.current.length === 0) return
@@ -379,9 +941,9 @@ function App() {
     syncBoard()
   }
 
-  // CLEAR BOARD
+  // CLEAR CURRENT PAGE
   const clearBoard = () => {
-    if (!socketRef.current?.connected) return
+    if (!socketRef.current?.connected || !canvasRef.current) return
 
     const canvas = canvasRef.current
     const ctx = canvas.getContext('2d')
@@ -390,17 +952,32 @@ function App() {
 
     historyRef.current = []
     redoRef.current = []
+    setTextEditor(null)
 
-    socketRef.current.emit('clear-board', roomCode)
+    syncBoard()
   }
 
-  // DOWNLOAD BOARD
+  // DOWNLOAD CURRENT PAGE
   const downloadBoard = () => {
     if (!canvasRef.current) return
 
+    const canvas = canvasRef.current
+    const exportCanvas = document.createElement('canvas')
+
+    exportCanvas.width = canvas.width
+    exportCanvas.height = canvas.height
+
+    const ctx = exportCanvas.getContext('2d')
+
+    ctx.fillStyle =
+      background === 'blackboard' ? '#171717' : '#ffffff'
+
+    ctx.fillRect(0, 0, exportCanvas.width, exportCanvas.height)
+    ctx.drawImage(canvas, 0, 0)
+
     const link = document.createElement('a')
-    link.download = 'CollabBoard.png'
-    link.href = canvasRef.current.toDataURL('image/png')
+    link.download = `CollabBoard-Page-${currentPage + 1}.png`
+    link.href = exportCanvas.toDataURL('image/png')
     link.click()
   }
 
@@ -442,8 +1019,8 @@ function App() {
             </h2>
 
             <p className="mt-6 max-w-lg text-base leading-8 text-slate-400 sm:text-lg">
-              A collaborative online whiteboard where teams can draw,
-              share ideas and communicate in real time.
+              A collaborative online whiteboard where teachers and
+              students can draw, share ideas and communicate in real time.
             </p>
 
             <div className="mt-8 grid max-w-lg grid-cols-3 gap-3">
@@ -508,7 +1085,10 @@ function App() {
               value={joinCode}
               onChange={(e) => {
                 setJoinCode(
-                  e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6)
+                  e.target.value
+                    .toUpperCase()
+                    .replace(/[^A-Z0-9]/g, '')
+                    .slice(0, 6)
                 )
                 setErrorMessage('')
               }}
@@ -541,7 +1121,7 @@ function App() {
     )
   }
 
-  // WHITEBOARD PAGE
+  // CLASSROOM PAGE
   return (
     <div className="min-h-screen bg-slate-100 text-slate-800">
       <header className="flex flex-wrap items-center justify-between gap-4 bg-slate-950 px-4 py-4 text-white sm:px-6 md:px-8">
@@ -590,102 +1170,136 @@ function App() {
           </p>
         )}
 
-        {/* DRAWING TOOLBAR */}
-        <section className="mb-5 rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
-          <div className="mb-4 flex items-center justify-between gap-2">
-            <h2 className="font-bold text-slate-800">Drawing tools</h2>
-            <span className="text-xs text-slate-400">YOUR CREATIVE SPACE</span>
+        <section className="mb-5">
+          <Toolbar
+            activeTool={activeTool}
+            onToolChange={(tool) => {
+              if (SUPPORTED_TOOLS.includes(tool)) {
+                setActiveTool(tool)
+                setErrorMessage('')
+                setTextEditor(null)
+              } else {
+                setErrorMessage(
+                  `${tool} tool is not implemented yet. We will add it next.`
+                )
+              }
+            }}
+            color={color}
+            onColorChange={setColor}
+            size={size}
+            onSizeChange={setSize}
+            onUndo={undo}
+            onRedo={redo}
+            onClear={clearBoard}
+          />
+
+          {/* MULTIPLE PAGE CONTROLS */}
+          <div className="mt-3 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-white p-3 shadow-sm">
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                onClick={addPage}
+                disabled={pages.length >= MAX_PAGES}
+                className="rounded-lg bg-blue-600 px-4 py-2 text-sm font-semibold text-white transition hover:bg-blue-500 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                + Add Page
+              </button>
+
+              <button
+                onClick={() => goToPage(currentPage - 1)}
+                disabled={currentPage === 0}
+                className="rounded-lg border border-slate-300 px-3 py-2 text-sm font-semibold transition hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-40"
+              >
+                ← Previous
+              </button>
+
+              <span className="min-w-[100px] text-center text-sm font-bold text-slate-700">
+                Page {currentPage + 1} of {pages.length}
+              </span>
+
+              <button
+                onClick={() => goToPage(currentPage + 1)}
+                disabled={currentPage === pages.length - 1}
+                className="rounded-lg border border-slate-300 px-3 py-2 text-sm font-semibold transition hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-40"
+              >
+                Next →
+              </button>
+
+              <button
+                onClick={deletePage}
+                disabled={pages.length <= 1}
+                className="rounded-lg bg-red-50 px-3 py-2 text-sm font-semibold text-red-600 transition hover:bg-red-100 disabled:cursor-not-allowed disabled:opacity-40"
+              >
+                🗑 Delete Page
+              </button>
+            </div>
+
+            <span className="text-xs text-slate-500">
+              Maximum {MAX_PAGES} pages
+            </span>
           </div>
 
-          <div className="flex flex-wrap items-center gap-3">
+          {/* BOARD STYLE CONTROLS */}
+          <div className="mt-3 flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="mr-1 text-sm font-semibold text-slate-700">
+                Board style:
+              </span>
+
+              <button
+                onClick={() => changeBackground('white')}
+                className={`rounded-lg border px-4 py-2 text-sm font-semibold transition ${
+                  background === 'white'
+                    ? 'border-blue-500 bg-blue-50 text-blue-700'
+                    : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-50'
+                }`}
+              >
+                ◻ Whiteboard
+              </button>
+
+              <button
+                onClick={() => changeBackground('blackboard')}
+                className={`rounded-lg border px-4 py-2 text-sm font-semibold transition ${
+                  background === 'blackboard'
+                    ? 'border-green-700 bg-green-100 text-green-900'
+                    : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-50'
+                }`}
+              >
+                ▰ Blackboard
+              </button>
+            </div>
+
             <button
-              onClick={() => setEraser(false)}
-              className={`rounded-lg px-4 py-2 text-sm font-semibold transition ${
-                !eraser
-                  ? 'bg-blue-600 text-white'
-                  : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
-              }`}
+              onClick={downloadBoard}
+              className="rounded-lg bg-green-100 px-4 py-2 text-sm font-semibold text-green-700 transition hover:bg-green-200"
             >
-              ✏️ Pen
+              ↓ Download PNG
             </button>
-
-            <button
-              onClick={() => setEraser(true)}
-              className={`rounded-lg px-4 py-2 text-sm font-semibold transition ${
-                eraser
-                  ? 'bg-blue-600 text-white'
-                  : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
-              }`}
-            >
-              🧽 Eraser
-            </button>
-
-            <div className="flex items-center gap-2 rounded-lg bg-slate-100 px-3 py-2">
-              <label className="text-sm font-medium">Colour</label>
-              <input
-                type="color"
-                value={color}
-                onChange={(e) => setColor(e.target.value)}
-                className="h-7 w-9 cursor-pointer"
-              />
-            </div>
-
-            <div className="flex items-center gap-2 rounded-lg bg-slate-100 px-3 py-2">
-              <label className="text-sm font-medium">Size</label>
-              <input
-                type="range"
-                min="1"
-                max="20"
-                value={size}
-                onChange={(e) => setSize(Number(e.target.value))}
-                className="w-20"
-              />
-              <span className="w-5 text-sm font-bold">{size}</span>
-            </div>
-
-            <div className="flex flex-wrap gap-2">
-              <button
-                onClick={undo}
-                className="rounded-lg bg-purple-100 px-3 py-2 text-sm font-semibold text-purple-700 transition hover:bg-purple-200"
-              >
-                ↩ Undo
-              </button>
-
-              <button
-                onClick={redo}
-                className="rounded-lg bg-indigo-100 px-3 py-2 text-sm font-semibold text-indigo-700 transition hover:bg-indigo-200"
-              >
-                ↪ Redo
-              </button>
-
-              <button
-                onClick={clearBoard}
-                className="rounded-lg bg-red-100 px-3 py-2 text-sm font-semibold text-red-700 transition hover:bg-red-200"
-              >
-                Clear
-              </button>
-
-              <button
-                onClick={downloadBoard}
-                className="rounded-lg bg-green-100 px-3 py-2 text-sm font-semibold text-green-700 transition hover:bg-green-200"
-              >
-                ↓ Download PNG
-              </button>
-            </div>
           </div>
         </section>
 
-        {/* WHITEBOARD AND SIDEBAR */}
         <div className="grid grid-cols-1 gap-5 xl:grid-cols-[minmax(0,1fr)_340px]">
           <section className="min-w-0">
             <div className="mb-3 flex items-center justify-between gap-2">
-              <h2 className="font-bold text-slate-800">Shared whiteboard</h2>
+              <h2 className="font-bold text-slate-800">
+                Shared {background === 'blackboard' ? 'blackboard' : 'whiteboard'}
+              </h2>
+
               <span className="text-xs text-green-600">
                 ● Live collaboration
               </span>
             </div>
 
-            <div className="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm">
+            <div
+              className={`relative overflow-hidden rounded-2xl border shadow-sm ${
+                background === 'blackboard'
+                  ? 'border-green-950 bg-green-900'
+                  : 'border-slate-200 bg-white'
+              }`}
+              style={{
+                backgroundColor:
+                  background === 'blackboard' ? '#171717' : '#ffffff'
+              }}
+            >
               <canvas
                 ref={canvasRef}
                 width={1100}
@@ -697,15 +1311,49 @@ function App() {
                 onLostPointerCapture={stopDrawing}
                 className="block h-auto w-full cursor-crosshair touch-none"
               />
+
+              {textEditor && (
+                <textarea
+                  autoFocus
+                  value={textEditor.value}
+                  onChange={(e) =>
+                    setTextEditor((prev) =>
+                      prev ? { ...prev, value: e.target.value } : null
+                    )
+                  }
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && e.ctrlKey) {
+                      e.preventDefault()
+                      placeText()
+                    }
+
+                    if (e.key === 'Escape') {
+                      setTextEditor(null)
+                    }
+                  }}
+                  placeholder="Type your text..."
+                  rows={3}
+                  style={{
+                    position: 'absolute',
+                    left: `${(textEditor.x / 1100) * 100}%`,
+                    top: `${(textEditor.y / 600) * 100}%`,
+                    color,
+                    fontSize: `${size * 5}px`,
+                    lineHeight: 1.3
+                  }}
+                  className="z-10 w-[280px] max-w-[70%] resize rounded-lg border-2 border-blue-500 bg-white/95 p-2 font-sans shadow-lg outline-none"
+                />
+              )}
             </div>
 
             <p className="mt-3 text-center text-xs text-slate-500">
-              Draw, share and collaborate with everyone in your room.
+              Select Text and click on the board to type. Press Ctrl + Enter
+              to place text, or Escape to cancel. Select Highlight to mark
+              important content. Each page keeps its own drawing and board style.
             </p>
           </section>
 
           <aside className="flex min-w-0 flex-col gap-5">
-            {/* PARTICIPANTS */}
             <section className="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm">
               <div className="flex items-center justify-between bg-slate-950 px-5 py-4 text-white">
                 <h2 className="font-bold">👥 Participants</h2>
@@ -732,7 +1380,7 @@ function App() {
                       <p className="text-xs text-green-600">Online</p>
                     </div>
 
-                    {user.id === socketRef.current?.id && (
+                    {user.id === mySocketId && (
                       <span className="text-xs font-semibold text-blue-600">
                         You
                       </span>
@@ -748,7 +1396,6 @@ function App() {
               </div>
             </section>
 
-            {/* LIVE CHAT */}
             <section className="flex h-[440px] flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm">
               <div className="bg-slate-950 px-5 py-4 text-white">
                 <h2 className="font-bold">💬 Live Chat</h2>
@@ -773,6 +1420,7 @@ function App() {
                       <strong className="text-sm text-blue-700">
                         {msg.sender}
                       </strong>
+
                       <span className="text-xs text-slate-400">
                         {msg.time}
                       </span>
@@ -802,7 +1450,9 @@ function App() {
 
                 <button
                   onClick={sendMessage}
-                  disabled={!message.trim() || connectionStatus !== 'Connected'}
+                  disabled={
+                    !message.trim() || connectionStatus !== 'Connected'
+                  }
                   className="rounded-lg bg-blue-600 px-4 py-2 text-sm font-semibold text-white transition hover:bg-blue-500 disabled:cursor-not-allowed disabled:opacity-50"
                 >
                   Send

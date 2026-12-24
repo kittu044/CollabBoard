@@ -13,6 +13,7 @@ const app = express()
 const FRONTEND_URL = process.env.FRONTEND_URL || 'http://localhost:5173'
 const PORT = process.env.PORT || 5000
 const MAX_IMAGE_SIZE = 5 * 1024 * 1024
+const MAX_PAGES = 30
 
 app.use(cors({ origin: FRONTEND_URL }))
 
@@ -114,6 +115,70 @@ function leaveCurrentRoom(socket) {
   }
 }
 
+function validImage(image) {
+  return (
+    typeof image === 'string' &&
+    (
+      image === '' ||
+      (
+        image.startsWith('data:image/png;base64,') &&
+        Buffer.byteLength(image, 'utf8') <= MAX_IMAGE_SIZE
+      )
+    )
+  )
+}
+
+function validPage(page) {
+  return (
+    page &&
+    typeof page === 'object' &&
+    validImage(page.image) &&
+    ['white', 'blackboard'].includes(page.background)
+  )
+}
+
+function getBoardPages(board) {
+  if (Array.isArray(board.pages) && board.pages.length > 0) {
+    return board.pages.map((page) => ({
+      image: page.image || '',
+      background: page.background || 'white'
+    }))
+  }
+
+  return [{
+    image: board.image || '',
+    background: board.background || 'white'
+  }]
+}
+
+async function savePage(roomCode, pageIndex, page) {
+  const board = await Board.findOne({ roomCode })
+
+  if (!board) return null
+
+  const pages = getBoardPages(board)
+
+  while (pages.length <= pageIndex) {
+    pages.push({ image: '', background: 'white' })
+  }
+
+  pages[pageIndex] = page
+
+  board.pages = pages
+
+  // Keep older board fields compatible
+  if (pageIndex === 0) {
+    board.image = page.image
+    board.background = page.background
+  }
+
+  board.updatedAt = new Date()
+
+  await board.save()
+
+  return board
+}
+
 io.on('connection', (socket) => {
   console.log('User connected:', socket.id)
 
@@ -136,17 +201,21 @@ io.on('connection', (socket) => {
       const existingBoard = await Board.findOne({ roomCode })
 
       if (existingBoard) {
-        sendResponse(
-          callback,
-          false,
-          'That room code already exists. Please create another room.'
-        )
+        sendResponse(callback, false, 'That room code already exists. Please create another room.')
         return
+      }
+
+      const initialPage = {
+        image: '',
+        background: 'white'
       }
 
       await Board.create({
         roomCode,
         image: '',
+        background: 'white',
+        pages: [initialPage],
+        activePage: 0,
         updatedAt: new Date()
       })
 
@@ -157,7 +226,12 @@ io.on('connection', (socket) => {
       socket.join(roomCode)
 
       sendResponse(callback, true)
-      socket.emit('load-board', '')
+
+      socket.emit('load-board', {
+        pages: [initialPage],
+        activePage: 0
+      })
+
       updateRoomParticipants(roomCode)
 
       console.log(`Room ${roomCode} created`)
@@ -178,11 +252,7 @@ io.on('connection', (socket) => {
     const username = data?.username
 
     if (!validRoomCode(roomCode)) {
-      sendResponse(
-        callback,
-        false,
-        'Room codes must contain exactly 6 letters or numbers.'
-      )
+      sendResponse(callback, false, 'Room codes must contain exactly 6 letters or numbers.')
       return
     }
 
@@ -195,12 +265,21 @@ io.on('connection', (socket) => {
       const board = await Board.findOne({ roomCode })
 
       if (!board) {
-        sendResponse(
-          callback,
-          false,
-          'Room not found. Check the code or ask the room creator for a valid code.'
-        )
+        sendResponse(callback, false, 'Room not found. Check the code or ask the room creator for a valid code.')
         return
+      }
+
+      const pages = getBoardPages(board)
+      const activePage = Math.min(
+        Math.max(board.activePage || 0, 0),
+        pages.length - 1
+      )
+
+      // Migrate older saved boards
+      if (!board.pages || board.pages.length === 0) {
+        board.pages = pages
+        board.activePage = activePage
+        await board.save()
       }
 
       leaveCurrentRoom(socket)
@@ -210,7 +289,12 @@ io.on('connection', (socket) => {
       socket.join(roomCode)
 
       sendResponse(callback, true)
-      socket.emit('load-board', board.image || '')
+
+      socket.emit('load-board', {
+        pages,
+        activePage
+      })
+
       updateRoomParticipants(roomCode)
 
       console.log(`User joined room ${roomCode}`)
@@ -259,42 +343,184 @@ io.on('connection', (socket) => {
     })
   })
 
-  // CLEAR BOARD
-  socket.on('clear-board', async (roomCode) => {
-    if (!isRoomMember(socket, roomCode)) return
-
-    try {
-      await Board.findOneAndUpdate(
-        { roomCode },
-        { image: '', updatedAt: new Date() }
-      )
-
-      socket.to(roomCode).emit('clear-board')
-      console.log('Board cleared:', roomCode)
-    } catch (error) {
-      console.error('Error clearing saved board:', error.message)
-    }
-  })
-
-  // SAVE AND SYNCHRONIZE BOARD
-  socket.on('sync-board', async (data) => {
+  // UPDATE ONE PAGE
+  socket.on('page-update', async (data) => {
     if (!data || !isRoomMember(socket, data.roomCode)) return
 
-    const image = data.image
+    const { pageIndex, image, background } = data
 
     if (
-      typeof image !== 'string' ||
-      !image.startsWith('data:image/png;base64,') ||
-      Buffer.byteLength(image, 'utf8') > MAX_IMAGE_SIZE
+      !Number.isInteger(pageIndex) ||
+      pageIndex < 0 ||
+      pageIndex >= MAX_PAGES ||
+      !validPage({ image, background })
     ) {
       return
     }
 
     try {
-      await Board.findOneAndUpdate(
-        { roomCode: data.roomCode },
-        { image, updatedAt: new Date() }
-      )
+      await savePage(data.roomCode, pageIndex, {
+        image,
+        background
+      })
+
+      socket.to(data.roomCode).emit('page-updated', {
+        pageIndex,
+        image,
+        background
+      })
+    } catch (error) {
+      console.error('Error saving page:', error.message)
+    }
+  })
+
+  // ADD OR DELETE PAGES
+  socket.on('pages-update', async (data) => {
+    if (!data || !isRoomMember(socket, data.roomCode)) return
+
+    const { pages, activePage } = data
+
+    if (
+      !Array.isArray(pages) ||
+      pages.length < 1 ||
+      pages.length > MAX_PAGES ||
+      !pages.every(validPage) ||
+      !Number.isInteger(activePage) ||
+      activePage < 0 ||
+      activePage >= pages.length
+    ) {
+      return
+    }
+
+    try {
+      const board = await Board.findOne({ roomCode: data.roomCode })
+
+      if (!board) return
+
+      board.pages = pages
+      board.activePage = activePage
+
+      board.image = pages[0].image
+      board.background = pages[0].background
+
+      board.updatedAt = new Date()
+
+      await board.save()
+
+      io.to(data.roomCode).emit('pages-updated', {
+        pages,
+        activePage
+      })
+
+      console.log(`Pages updated in room ${data.roomCode}`)
+    } catch (error) {
+      console.error('Error updating pages:', error.message)
+    }
+  })
+
+  // SWITCH ACTIVE PAGE
+  socket.on('page-change', async (data) => {
+    if (!data || !isRoomMember(socket, data.roomCode)) return
+
+    if (
+      !Number.isInteger(data.activePage) ||
+      data.activePage < 0 ||
+      data.activePage >= MAX_PAGES
+    ) {
+      return
+    }
+
+    try {
+      const board = await Board.findOne({ roomCode: data.roomCode })
+
+      if (!board) return
+
+      const pages = getBoardPages(board)
+
+      if (data.activePage >= pages.length) return
+
+      board.activePage = data.activePage
+      board.updatedAt = new Date()
+
+      await board.save()
+
+      io.to(data.roomCode).emit('page-changed', data.activePage)
+    } catch (error) {
+      console.error('Error changing page:', error.message)
+    }
+  })
+
+  // CHANGE AND SAVE BOARD BACKGROUND (LEGACY SUPPORT)
+  socket.on('change-background', async (data) => {
+    if (!data || !isRoomMember(socket, data.roomCode)) return
+
+    if (!['white', 'blackboard'].includes(data.background)) return
+
+    try {
+      const board = await Board.findOne({ roomCode: data.roomCode })
+
+      if (!board) return
+
+      const pages = getBoardPages(board)
+      pages[0].background = data.background
+
+      board.pages = pages
+      board.background = data.background
+      board.updatedAt = new Date()
+
+      await board.save()
+
+      io.to(data.roomCode).emit('background-changed', data.background)
+    } catch (error) {
+      console.error('Error saving background:', error.message)
+    }
+  })
+
+  // CLEAR BOARD (LEGACY SUPPORT)
+  socket.on('clear-board', async (roomCode) => {
+    if (!isRoomMember(socket, roomCode)) return
+
+    try {
+      const board = await Board.findOne({ roomCode })
+
+      if (!board) return
+
+      const pages = getBoardPages(board)
+      pages[0].image = ''
+
+      board.pages = pages
+      board.image = ''
+      board.updatedAt = new Date()
+
+      await board.save()
+
+      socket.to(roomCode).emit('clear-board')
+    } catch (error) {
+      console.error('Error clearing saved board:', error.message)
+    }
+  })
+
+  // SAVE AND SYNCHRONIZE BOARD (LEGACY SUPPORT)
+  socket.on('sync-board', async (data) => {
+    if (!data || !isRoomMember(socket, data.roomCode)) return
+
+    const image = data.image
+
+    if (!validImage(image) || image === '') return
+
+    try {
+      const board = await Board.findOne({ roomCode })
+
+      if (!board) return
+
+      const pages = getBoardPages(board)
+      pages[0].image = image
+
+      board.pages = pages
+      board.image = image
+      board.updatedAt = new Date()
+
+      await board.save()
 
       socket.to(data.roomCode).emit('sync-board', image)
     } catch (error) {
